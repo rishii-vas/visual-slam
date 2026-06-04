@@ -1,436 +1,364 @@
-    #!/usr/bin/env python3
+"""
+sensor_node.py — Module A1, Sensor Layer
+=========================================
+Subscribes to: nothing
+Publishes to:
+  /camera/image_raw   (sensor_msgs/Image)
+  /camera/camera_info (sensor_msgs/CameraInfo)
+
+Modes:
+  Normal : reads from physical Logitech C920 via OpenCV
+  Mock   : replays bags/test_room_run1.db3 via ros2bag play subprocess
+
+Usage:
+  ros2 run sensor_layer sensor_node
+  ros2 run sensor_layer sensor_node --ros-args -p use_mock:=true
+"""
+
+import os
+import sys
+import time
+import subprocess
+import yaml
+
+import cv2
+import rclpy
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rcl_interfaces.msg import ParameterDescriptor
+
+from sensor_msgs.msg import Image, CameraInfo
+from std_msgs.msg import Header
+from builtin_interfaces.msg import Time
+from cv_bridge import CvBridge
+
+
+# ---------------------------------------------------------------------------
+# Constants — change via ROS 2 params, never hardcode at call sites
+# ---------------------------------------------------------------------------
+DEFAULT_DEVICE        = "/dev/video0"
+DEFAULT_WIDTH         = 640
+DEFAULT_HEIGHT        = 480
+DEFAULT_FPS           = 30
+DEFAULT_CALIBRATION   = "config/camera_calibration.yaml"
+DEFAULT_BAG_PATH      = "bags/test_room_run1.db3"
+DEFAULT_FRAME_ID      = "camera"
+DEFAULT_USE_MOCK      = False
+
+
+class SensorNode(Node):
     """
-    Sensor Node Module for Visual SLAM System.
-
-    This node is responsible for managing the sensor layer, supporting two modes:
-    1. Live Camera Mode: Launches the Logitech C920 using the optimized usb_cam
-    ROS 2 package as a subprocess with fallback to a pure-Python OpenCV frame loop
-    if usb_cam is not installed or device is not accessible.
-    2. Mock Mode: Replays images and calibration data from a recorded sqlite3 ROS 2 bag
-    file, automatically rewriting the timestamps to keep them synchronized with the
-    current ROS clock.
+    ROS 2 node that captures frames from the Logitech C920
+    and publishes them as sensor_msgs/Image on /camera/image_raw.
+    Simultaneously publishes calibration data on /camera/camera_info.
+    In mock mode, replays a pre-recorded bag file instead.
     """
 
-    import os
-    import sys
-    import time
-    import yaml
-    import sqlite3
-    import subprocess
-    import threading
+    def __init__(self):
+        super().__init__("sensor_node")
 
-    import rclpy
-    from rclpy.node import Node
-    from rclpy.serialization import deserialize_message
-    from sensor_msgs.msg import Image, CameraInfo
+        # ----------------------------------------------------------------
+        # Declare all parameters — nothing is hardcoded below this block
+        # ----------------------------------------------------------------
+        self.declare_parameter(
+            "device", DEFAULT_DEVICE,
+            ParameterDescriptor(description="Video device path, e.g. /dev/video0"))
+        self.declare_parameter(
+            "image_width", DEFAULT_WIDTH,
+            ParameterDescriptor(description="Capture width in pixels (locked to 640)"))
+        self.declare_parameter(
+            "image_height", DEFAULT_HEIGHT,
+            ParameterDescriptor(description="Capture height in pixels (locked to 480)"))
+        self.declare_parameter(
+            "fps", DEFAULT_FPS,
+            ParameterDescriptor(description="Target frames per second"))
+        self.declare_parameter(
+            "calibration_file", DEFAULT_CALIBRATION,
+            ParameterDescriptor(description="Path to camera_calibration.yaml"))
+        self.declare_parameter(
+            "bag_path", DEFAULT_BAG_PATH,
+            ParameterDescriptor(description="Path to .db3 bag file used in mock mode"))
+        self.declare_parameter(
+            "frame_id", DEFAULT_FRAME_ID,
+            ParameterDescriptor(description="TF frame ID stamped on every message"))
+        self.declare_parameter(
+            "use_mock", DEFAULT_USE_MOCK,
+            ParameterDescriptor(description="If true, replay bag instead of reading camera"))
 
-    # Detect OpenCV availability for direct fallback capture
-    try:
-        import cv2
-        from cv_bridge import CvBridge
-        OPENCV_AVAILABLE = True
-    except ImportError:
-        OPENCV_AVAILABLE = False
+        # ----------------------------------------------------------------
+        # Read parameters
+        # ----------------------------------------------------------------
+        self.device         = self.get_parameter("device").value
+        self.width          = self.get_parameter("image_width").value
+        self.height         = self.get_parameter("image_height").value
+        self.fps            = self.get_parameter("fps").value
+        self.calib_path     = self.get_parameter("calibration_file").value
+        self.bag_path       = self.get_parameter("bag_path").value
+        self.frame_id       = self.get_parameter("frame_id").value
+        self.use_mock       = self.get_parameter("use_mock").value
 
-    class SensorNode(Node):
-        def __init__(self):
-            super().__init__('sensor_node')
-            
-            # Declare ROS 2 parameters
-            self.declare_parameter('mock', False)
-            self.declare_parameter('video_device', '/dev/video0')
-            self.declare_parameter('image_width', 640)
-            self.declare_parameter('image_height', 480)
-            self.declare_parameter('framerate', 30.0)
-            self.declare_parameter('camera_name', 'c920_webcam')
-            self.declare_parameter('calibration_file', 'config/camera_calibration.yaml')
-            self.declare_parameter('bag_path', 'bags/test_room_run1.db3')
-            
-            # Retrieve parameter values
-            self.mock = self.get_parameter('mock').value
-            self.video_device = self.get_parameter('video_device').value
-            self.image_width = self.get_parameter('image_width').value
-            self.image_height = self.get_parameter('image_height').value
-            self.framerate = self.get_parameter('framerate').value
-            self.camera_name = self.get_parameter('camera_name').value
-            self.calibration_file = self.get_parameter('calibration_file').value
-            self.bag_path = self.get_parameter('bag_path').value
-            
-            # Override mock mode parameter if `--mock` or `-m` command line flags are supplied
-            if '--mock' in sys.argv or '-m' in sys.argv:
-                self.mock = True
+        # ----------------------------------------------------------------
+        # Publishers
+        # ----------------------------------------------------------------
+        self.image_pub = self.create_publisher(Image, "/camera/image_raw", 10)
+        self.info_pub  = self.create_publisher(CameraInfo, "/camera/camera_info", 10)
 
-            # Diagnostics trackers
-            self.image_count = 0
-            self.last_log_time = time.time()
-            self.usb_cam_proc = None
-            self.cap = None
-            self.conn = None
-            
-            # Setup output publishers (FROZEN TOPIC CONTRACT)
-            self.image_pub = self.create_publisher(Image, '/camera/image_raw', 10)
-            self.camera_info_pub = self.create_publisher(CameraInfo, '/camera/camera_info', 10)
-            
-            # Configure and execute based on selected mode
-            if self.mock:
-                self.setup_mock_mode()
-            else:
-                self.setup_live_mode()
+        # ----------------------------------------------------------------
+        # Utilities
+        # ----------------------------------------------------------------
+        self.bridge        = CvBridge()
+        self.camera_info   = None   # populated by _load_calibration()
+        self.cap           = None   # cv2.VideoCapture handle
+        self.mock_process  = None   # subprocess handle for bag replay
+        self._frame_times  = []     # rolling window for FPS calculation
 
-        def load_calibration_file(self):
-            """Loads and parses the camera calibration yaml file into a CameraInfo message."""
-            if not os.path.exists(self.calibration_file):
-                return None
-                
-            try:
-                with open(self.calibration_file, 'r') as f:
-                    calib_data = yaml.safe_load(f)
-                    
-                camera_info_msg = CameraInfo()
-                camera_info_msg.width = calib_data.get('image_width', self.image_width)
-                camera_info_msg.height = calib_data.get('image_height', self.image_height)
-                camera_info_msg.distortion_model = calib_data.get('distortion_model', 'plumb_bob')
-                
-                # Load K (camera matrix)
-                if 'camera_matrix' in calib_data:
-                    camera_info_msg.k = [float(x) for x in calib_data['camera_matrix']['data']]
-                else:
-                    camera_info_msg.k = [0.0] * 9
-                    
-                # Load D (distortion coefficients)
-                if 'distortion_coefficients' in calib_data:
-                    camera_info_msg.d = [float(x) for x in calib_data['distortion_coefficients']['data']]
-                else:
-                    camera_info_msg.d = [0.0] * 5
-                    
-                # Load R (rectification matrix)
-                if 'rectification_matrix' in calib_data:
-                    camera_info_msg.r = [float(x) for x in calib_data['rectification_matrix']['data']]
-                else:
-                    camera_info_msg.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-                    
-                # Load P (projection matrix)
-                if 'projection_matrix' in calib_data:
-                    camera_info_msg.p = [float(x) for x in calib_data['projection_matrix']['data']]
-                else:
-                    camera_info_msg.p = [0.0] * 12
-                    
-                return camera_info_msg
-            except Exception as e:
-                self.get_logger().error(f"Failed to parse calibration yaml file: {e}")
-                return None
+        # ----------------------------------------------------------------
+        # Startup sequence
+        # ----------------------------------------------------------------
+        self._load_calibration()    # must succeed or node exits
 
-        def setup_mock_mode(self):
-            """Initializes and runs the sqlite3 standalone bag reader for playback."""
-            self.get_logger().info("Initializing MOCK MODE (Bag Playback)...")
-            
-            # Exit cleanly if mock bag is missing
-            if not os.path.exists(self.bag_path):
-                self.get_logger().error(f"CRITICAL: Mock bag file not found at: {self.bag_path}")
-                sys.exit(1)
-                
-            # Exit cleanly if camera calibration config is missing
-            if not os.path.exists(self.calibration_file):
-                self.get_logger().error(f"CRITICAL: Calibration file missing: {self.calibration_file}")
-                sys.exit(1)
-                
-            # Load and verify camera calibration
-            self.camera_info_msg = self.load_calibration_file()
-            if self.camera_info_msg is None:
-                self.get_logger().error(f"CRITICAL: Failed to load calibration file: {self.calibration_file}")
-                sys.exit(1)
-            self.get_logger().info(f"Calibration loaded status: SUCCESS from {self.calibration_file}")
-            
-            # Load messages from standalone sqlite3 bag file
-            try:
-                self.get_logger().info(f"Loading bag data from: {self.bag_path}")
-                self.conn = sqlite3.connect(self.bag_path)
-                self.cursor = self.conn.cursor()
-                
-                # Map topic database keys
-                self.cursor.execute("SELECT id, name, type FROM topics")
-                self.topics = {row[0]: {'name': row[1], 'type': row[2]} for row in self.cursor.fetchall()}
-                
-                # Verify if bag contains visual data
-                has_image = any('Image' in t['type'] for t in self.topics.values())
-                if not has_image:
-                    self.get_logger().error("CRITICAL: Mock bag does not contain any image messages. Exiting.")
-                    sys.exit(1)
-                    
-                # Retrieve all messages sorted chronologically
-                self.cursor.execute("SELECT topic_id, timestamp, data FROM messages ORDER BY timestamp ASC")
-                self.messages = self.cursor.fetchall()
-                if not self.messages:
-                    self.get_logger().error("CRITICAL: Mock bag contains 0 messages. Exiting.")
-                    sys.exit(1)
-                    
-                self.get_logger().info(f"Successfully loaded {len(self.messages)} messages from mock bag.")
-                
-                # Playback timestamp variables
-                self.bag_index = 0
-                self.start_bag_time = self.messages[0][1]
-                self.start_sys_time = self.get_clock().now()
-                
-                # High-resolution playback scheduler timer
-                self.playback_timer = self.create_timer(0.005, self.mock_playback_callback)
-                
-            except Exception as e:
-                self.get_logger().error(f"CRITICAL: SQLite3 Bag connection failed: {e}")
-                sys.exit(1)
+        if self.use_mock:
+            self._start_mock_mode()
+        else:
+            self._open_camera()
 
-        def mock_playback_callback(self):
-            """Callback to publish deserialized bag messages based on relative timestamps."""
-            if not self.messages:
-                return
-                
-            current_sys_time = self.get_clock().now()
-            elapsed_sys_ns = (current_sys_time - self.start_sys_time).nanoseconds
-            
-            while self.bag_index < len(self.messages):
-                topic_id, timestamp, data = self.messages[self.bag_index]
-                relative_bag_ns = timestamp - self.start_bag_time
-                
-                if relative_bag_ns <= elapsed_sys_ns:
-                    topic_info = self.topics.get(topic_id)
-                    if topic_info:
-                        topic_type = topic_info['type']
-                        
-                        if 'Image' in topic_type:
-                            try:
-                                # Deserialize message
-                                msg = deserialize_message(data, Image)
-                                
-                                # Rewrite header parameters to keep downstream SLAM system synchronized
-                                msg.header.stamp = current_sys_time.to_msg()
-                                msg.header.frame_id = self.camera_name
-                                self.image_pub.publish(msg)
-                                self.image_count += 1
-                                
-                                # Publish synchronized CameraInfo matrix
-                                if self.camera_info_msg is not None:
-                                    self.camera_info_msg.header.stamp = msg.header.stamp
-                                    self.camera_info_msg.header.frame_id = self.camera_name
-                                    self.camera_info_pub.publish(self.camera_info_msg)
-                                
-                                # Periodically log diagnostics
-                                now = time.time()
-                                elapsed = now - self.last_log_time
-                                if elapsed >= 2.0:
-                                    actual_fps = self.image_count / elapsed
-                                    self.get_logger().info(f"--- SENSOR STATUS ---")
-                                    self.get_logger().info(f"  Mode: MOCK (sqlite3 bag replay)")
-                                    self.get_logger().info(f"  Resolution confirmed: {msg.width}x{msg.height}")
-                                    self.get_logger().info(f"  Actual publishing FPS: {actual_fps:.2f}")
-                                    self.get_logger().info(f"  Calibration loaded status: SUCCESS")
-                                    self.image_count = 0
-                                    self.last_log_time = now
-                                    
-                            except Exception as e:
-                                self.get_logger().warn(f"Failed to parse image from bag: {e}")
-                    self.bag_index += 1
-                else:
-                    break
-                    
-            # Loop playback
-            if self.bag_index >= len(self.messages):
-                self.get_logger().info("Reached end of mock bag file. Looping playback...")
-                self.bag_index = 0
-                self.start_sys_time = self.get_clock().now()
+        # ----------------------------------------------------------------
+        # Timer — fires at target FPS (mock mode: timer publishes nothing,
+        # bag replay handles its own timing via ros2 bag play)
+        # ----------------------------------------------------------------
+        period = 1.0 / float(self.fps)
+        self.timer = self.create_timer(period, self._timer_callback)
 
-        def setup_live_mode(self):
-            """Initializes live feed capture from Logitech C920 via usb_cam subprocess / OpenCV."""
-            self.get_logger().info("Initializing LIVE MODE (Logitech C920 driver)...")
-            
-            # Verify calibration configuration file
-            if not os.path.exists(self.calibration_file):
-                self.get_logger().error(f"CRITICAL: Calibration file missing: {self.calibration_file}")
-                sys.exit(1)
-                
-            # Verify physical USB video device path
-            if not os.path.exists(self.video_device):
-                self.get_logger().error(f"CRITICAL: Camera device not found: {self.video_device}. Ensure V4L2 USB passthrough is active in Docker.")
-                sys.exit(1)
-                
-            # Parse and verify camera calibration info
-            self.camera_info_msg = self.load_calibration_file()
-            if self.camera_info_msg is None:
-                self.get_logger().error(f"CRITICAL: Failed to parse calibration file: {self.calibration_file}")
-                sys.exit(1)
-            self.get_logger().info(f"Calibration loaded status: SUCCESS from {self.calibration_file}")
-            
-            self.use_fallback = False
-            
-            # Attempt launching the standard C++ usb_cam node as a subprocess
-            try:
-                cmd = [
-                    'ros2', 'run', 'usb_cam', 'usb_cam_node_exe',
-                    '--ros-args',
-                    '-p', f'video_device:={self.video_device}',
-                    '-p', f'image_width:={self.image_width}',
-                    '-p', f'image_height:={self.image_height}',
-                    '-p', f'framerate:={self.framerate}',
-                    '-p', f'camera_info_url:=file://{os.path.abspath(self.calibration_file)}',
-                    '-p', f'camera_name:={self.camera_name}',
-                    '-r', 'image_raw:=/camera/image_raw',
-                    '-r', 'camera_info:=/camera/camera_info'
-                ]
-                self.get_logger().info("Spawning usb_cam driver node process...")
-                self.usb_cam_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                
-                # Confirm subprocess health
-                time.sleep(1.0)
-                if self.usb_cam_proc.poll() is not None:
-                    self.get_logger().warn("usb_cam process closed immediately. Falling back to internal OpenCV capture.")
-                    self.use_fallback = True
-            except (FileNotFoundError, Exception) as e:
-                self.get_logger().warn(f"Unable to launch usb_cam package ({e}). Falling back to internal OpenCV capture.")
-                self.use_fallback = True
-                
-            if self.use_fallback:
-                self.setup_opencv_capture()
-            else:
-                # usb_cam is executing successfully. Subscribe to log performance.
-                self.image_sub = self.create_subscription(Image, '/camera/image_raw', self.monitor_live_callback, 10)
-                self.get_logger().info("usb_cam driver running. Listening to topics to verify performance...")
+        self.get_logger().info("sensor_node ready.")
 
-        def setup_opencv_capture(self):
-            """Configures native OpenCV frame capturer loop if usb_cam package is unavailable."""
-            if not OPENCV_AVAILABLE:
-                self.get_logger().error("CRITICAL: Internal Fallback impossible. OpenCV (cv2) or cv_bridge is missing.")
-                sys.exit(1)
-                
-            self.get_logger().info("Starting OpenCV camera capture...")
-            self.cap = cv2.VideoCapture(self.video_device)
-            if not self.cap.isOpened():
-                self.get_logger().error(f"CRITICAL: OpenCV could not open camera device {self.video_device}")
-                sys.exit(1)
-                
-            # Set parameters
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.image_width)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.image_height)
-            self.cap.set(cv2.CAP_PROP_FPS, self.framerate)
-            
-            # Verify and log camera resolution
-            actual_w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            actual_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            self.get_logger().info(f"OpenCV Camera initialized: confirmed resolution {actual_w}x{actual_h}")
-            
-            self.bridge = CvBridge()
-            
-            # Spawn high-performance background capture thread to prevent ROS executor blocking
-            self.capture_thread_active = True
-            self.capture_thread = threading.Thread(target=self.opencv_capture_loop)
-            self.capture_thread.daemon = True
-            self.capture_thread.start()
+    # ====================================================================
+    # Calibration
+    # ====================================================================
 
-        def opencv_capture_loop(self):
-            """High frequency frame capturer thread running OpenCV read loop."""
-            rate = self.create_rate(self.framerate)
-            while rclpy.ok() and self.capture_thread_active:
-                if self.cap is None:
-                    break
-                ret, frame = self.cap.read()
-                if not ret:
-                    self.get_logger().warn("Failed to capture frame from video device.")
-                    continue
-                    
-                current_time = self.get_clock().now()
-                
-                # Construct and publish image
-                try:
-                    msg = self.bridge.cv2_to_imgmsg(frame, encoding="bgr8")
-                    msg.header.stamp = current_time.to_msg()
-                    msg.header.frame_id = self.camera_name
-                    self.image_pub.publish(msg)
-                    self.image_count += 1
-                    
-                    # Publish calibration CameraInfo
-                    if self.camera_info_msg is not None:
-                        self.camera_info_msg.header.stamp = msg.header.stamp
-                        self.camera_info_msg.header.frame_id = self.camera_name
-                        self.camera_info_pub.publish(self.camera_info_msg)
-                        
-                    # Log diagnostic information periodically
-                    now = time.time()
-                    elapsed = now - self.last_log_time
-                    if elapsed >= 2.0:
-                        actual_fps = self.image_count / elapsed
-                        self.get_logger().info(f"--- SENSOR STATUS ---")
-                        self.get_logger().info(f"  Mode: LIVE (OpenCV Fallback)")
-                        self.get_logger().info(f"  Resolution confirmed: {msg.width}x{msg.height}")
-                        self.get_logger().info(f"  Actual publishing FPS: {actual_fps:.2f}")
-                        self.get_logger().info(f"  Calibration loaded status: SUCCESS")
-                        self.image_count = 0
-                        self.last_log_time = now
-                except Exception as e:
-                    self.get_logger().warn(f"Failed to publish OpenCV frame: {e}")
-                    
-                rate.sleep()
+    def _load_calibration(self):
+        """
+        Load camera_calibration.yaml and build a CameraInfo message.
+        Exits the node with a clear error if the file is missing or malformed.
+        """
+        if not os.path.isfile(self.calib_path):
+            self.get_logger().error(
+                f"Calibration file not found: '{self.calib_path}'\n"
+                "Run calibration_runner.py first, then retry."
+            )
+            sys.exit(1)
 
-        def monitor_live_callback(self, msg):
-            """Callback monitoring external usb_cam publisher output."""
-            self.image_count += 1
-            
-            # Verify resolution configuration
-            if msg.width != self.image_width or msg.height != self.image_height:
-                self.get_logger().warn(f"Resolution mismatch! Expected {self.image_width}x{self.image_height}, received {msg.width}x{msg.height}")
-                
-            now = time.time()
-            elapsed = now - self.last_log_time
-            if elapsed >= 2.0:
-                actual_fps = self.image_count / elapsed
-                self.get_logger().info(f"--- SENSOR STATUS ---")
-                self.get_logger().info(f"  Mode: LIVE (usb_cam driver node)")
-                self.get_logger().info(f"  Resolution confirmed: {msg.width}x{msg.height}")
-                self.get_logger().info(f"  Actual publishing FPS: {actual_fps:.2f}")
-                self.get_logger().info(f"  Calibration loaded status: SUCCESS")
-                self.image_count = 0
-                self.last_log_time = now
+        with open(self.calib_path, "r") as f:
+            data = yaml.safe_load(f)
 
-        def destroy_node(self):
-            """Lifecycle cleanups on shutdown to ensure subprocesses and camera frames close safely."""
-            self.get_logger().info("Executing clean shutdown sequence...")
-            
-            # Safely shut down background OpenCV capture threads
-            if hasattr(self, 'capture_thread_active'):
-                self.capture_thread_active = False
-                
-            # Cleanly terminate C++ usb_cam subprocess
-            if self.usb_cam_proc is not None:
-                self.get_logger().info("Terminating spawned usb_cam driver process...")
-                self.usb_cam_proc.terminate()
-                try:
-                    self.usb_cam_proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    self.get_logger().warn("usb_cam process failed to exit. Force killing...")
-                    self.usb_cam_proc.kill()
-                    
-            # Release physical camera
-            if self.cap is not None:
-                self.get_logger().info("Releasing camera capture device driver...")
-                self.cap.release()
-                
-            # Close SQLite database
-            if self.conn is not None:
-                self.get_logger().info("Closing SQLite bag database...")
-                self.conn.close()
-                
-            super().destroy_node()
-
-    def main(args=None):
-        rclpy.init(args=args)
-        node = None
         try:
-            node = SensorNode()
-            rclpy.spin(node)
-        except KeyboardInterrupt:
-            pass
-        except SystemExit:
-            pass
-        finally:
-            if node is not None:
-                node.destroy_node()
-            rclpy.shutdown()
+            msg              = CameraInfo()
+            msg.width        = int(data["image_width"])
+            msg.height       = int(data["image_height"])
+            msg.distortion_model = data.get("distortion_model", "plumb_bob")
+            msg.k            = list(data["camera_matrix"]["data"])       # 3x3 → 9 values
+            msg.d            = list(data["distortion_coefficients"]["data"])  # 5 values
+            msg.r            = [1.0, 0.0, 0.0,
+                                 0.0, 1.0, 0.0,
+                                 0.0, 0.0, 1.0]  # identity for monocular
+            msg.p            = [msg.k[0], msg.k[1], msg.k[2], 0.0,
+                                 msg.k[3], msg.k[4], msg.k[5], 0.0,
+                                 msg.k[6], msg.k[7], msg.k[8], 0.0]
+            self.camera_info = msg
+        except KeyError as e:
+            self.get_logger().error(
+                f"Calibration file is malformed — missing key: {e}\n"
+                "Re-run calibration_runner.py to regenerate a valid file."
+            )
+            sys.exit(1)
 
-    if __name__ == '__main__':
-        main()
+        # Validate resolution matches locked 640x480
+        if msg.width != DEFAULT_WIDTH or msg.height != DEFAULT_HEIGHT:
+            self.get_logger().error(
+                f"Calibration resolution {msg.width}x{msg.height} "
+                f"does not match required {DEFAULT_WIDTH}x{DEFAULT_HEIGHT}.\n"
+                "Re-run calibration at 640x480."
+            )
+            sys.exit(1)
+
+        self.get_logger().info(
+            f"Calibration loaded: {self.calib_path} "
+            f"({msg.width}x{msg.height}, {len(msg.d)} distortion coeffs)"
+        )
+
+    # ====================================================================
+    # Camera initialisation (normal mode)
+    # ====================================================================
+
+    def _open_camera(self):
+        """
+        Open the C920 via OpenCV and enforce 640x480 @ target FPS.
+        Exits cleanly if the device is not found or refuses the resolution.
+        """
+        self.get_logger().info(f"Opening camera: {self.device}")
+        self.cap = cv2.VideoCapture(self.device)
+
+        if not self.cap.isOpened():
+            self.get_logger().error(
+                f"Cannot open camera at '{self.device}'.\n"
+                "Check that the C920 is plugged in and Docker has USB passthrough "
+                "(--device /dev/video0 or privileged: true in docker-compose.yml)."
+            )
+            sys.exit(1)
+
+        # Force resolution and FPS — C920 supports 640x480 @ 30 natively
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH,  self.width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        self.cap.set(cv2.CAP_PROP_FPS,          self.fps)
+
+        # Read back and verify — camera may silently ignore unsupported modes
+        actual_w   = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        actual_h   = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        actual_fps = self.cap.get(cv2.CAP_PROP_FPS)
+
+        if actual_w != self.width or actual_h != self.height:
+            self.get_logger().error(
+                f"Camera returned {actual_w}x{actual_h} "
+                f"but {self.width}x{self.height} is required.\n"
+                "Try a different USB port or check usb_cam driver configuration."
+            )
+            self.cap.release()
+            sys.exit(1)
+
+        self.get_logger().info(
+            f"Camera opened: {actual_w}x{actual_h} @ {actual_fps:.1f} FPS "
+            f"on {self.device}"
+        )
+
+    # ====================================================================
+    # Mock mode
+    # ====================================================================
+
+    def _start_mock_mode(self):
+        """
+        Launch ros2 bag play as a subprocess so the bag publishes
+        /camera/image_raw and /camera/camera_info directly.
+        The timer callback is suppressed in mock mode — the bag drives timing.
+        """
+        if not os.path.isfile(self.bag_path):
+            self.get_logger().error(
+                f"Bag file not found: '{self.bag_path}'\n"
+                "Run bag_recorder.py first to record a session, "
+                "or ask Divyansh for the team's shared bag file."
+            )
+            sys.exit(1)
+
+        self.get_logger().info(f"Mock mode: replaying bag — {self.bag_path}")
+        self.mock_process = subprocess.Popen(
+            ["ros2", "bag", "play", self.bag_path, "--loop"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.get_logger().info(
+            "Bag replay started (looping). "
+            "Topics /camera/image_raw and /camera/camera_info are now live."
+        )
+
+    # ====================================================================
+    # Timer callback — main publish loop (normal mode only)
+    # ====================================================================
+
+    def _timer_callback(self):
+        """
+        Called at self.fps Hz.
+        In mock mode: does nothing — bag play drives its own timing.
+        In normal mode: grabs a frame, publishes Image + CameraInfo.
+        """
+        if self.use_mock:
+            return  # bag subprocess handles publishing
+
+        if self.cap is None or not self.cap.isOpened():
+            self.get_logger().warn("Camera not available — skipping frame.")
+            return
+
+        ret, frame = self.cap.read()
+        if not ret or frame is None:
+            self.get_logger().warn(
+                "Failed to read frame from camera. "
+                "Check USB connection and power supply."
+            )
+            return
+
+        now = self.get_clock().now().to_msg()
+
+        # --- Publish Image ---
+        img_msg              = self.bridge.cv2_to_imgmsg(frame, encoding="bgr8")
+        img_msg.header.stamp = now
+        img_msg.header.frame_id = self.frame_id
+        self.image_pub.publish(img_msg)
+
+        # --- Publish CameraInfo (same timestamp) ---
+        self.camera_info.header.stamp    = now
+        self.camera_info.header.frame_id = self.frame_id
+        self.info_pub.publish(self.camera_info)
+
+        # --- FPS logging (every 5 seconds) ---
+        self._log_fps()
+
+    # ====================================================================
+    # FPS logging helper
+    # ====================================================================
+
+    def _log_fps(self):
+        """
+        Maintains a rolling 30-frame window and logs actual FPS
+        to terminal every 5 seconds.
+        """
+        now = time.monotonic()
+        self._frame_times.append(now)
+
+        # Keep only the last 30 timestamps
+        if len(self._frame_times) > 30:
+            self._frame_times.pop(0)
+
+        # Log once every ~5 seconds (approximate via frame count)
+        if len(self._frame_times) == 30:
+            elapsed = self._frame_times[-1] - self._frame_times[0]
+            if elapsed > 0:
+                actual_fps = 29.0 / elapsed  # 29 intervals between 30 frames
+                self.get_logger().info(
+                    f"Publishing — {actual_fps:.1f} FPS | "
+                    f"{self.width}x{self.height} | "
+                    f"frame_id: {self.frame_id}"
+                )
+            self._frame_times.clear()   # reset window after logging
+
+    # ====================================================================
+    # Cleanup
+    # ====================================================================
+
+    def destroy_node(self):
+        """Release hardware and subprocess resources on shutdown."""
+        if self.cap is not None and self.cap.isOpened():
+            self.cap.release()
+            self.get_logger().info("Camera released.")
+
+        if self.mock_process is not None and self.mock_process.poll() is None:
+            self.mock_process.terminate()
+            self.get_logger().info("Bag replay process terminated.")
+
+        super().destroy_node()
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = SensorNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        node.get_logger().info("Shutdown requested — stopping sensor_node.")
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,7 +1,18 @@
-# .gitignore
 __pycache__/
 *.pyc
-*.db3
+
+# ROS2 build files
 build/
 install/
 log/
+
+# Large files
+bags/*.db3
+
+# OS-specific files
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
